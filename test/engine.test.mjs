@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createTable, openTable, s } from 'delta-typescript';
 import { deltaSource } from 'delta-typescript/sql';
-import { defineSchema, required, equal } from 'iceberg-typescript';
+import { defineSchema, required, optional, equal } from 'iceberg-typescript';
 import { LocalTable } from 'iceberg-typescript/table';
 import { SqlSession, icebergSource } from 'iceberg-sql';
 import { Enzyme } from 'enzyme-typescript';
@@ -120,7 +120,7 @@ test('append-only Delta, cost decision, rewrite and SQL fallback are explicit', 
   await f.compare(view, query);
   await assert.rejects(strict.refresh(), /change feed/);
   assert.deepEqual(await strict.read(), [{ n: 3n }]);
-  const q = 'SELECT DISTINCT store FROM orders ORDER BY store';
+  const q = 'SELECT DISTINCT store + 1 AS shifted FROM orders ORDER BY shifted';
   const slow = db.view('fallback', q);
   assert.equal((await slow.explain()).eligible, false);
   assert.equal((await slow.refresh()).strategy, 'full');
@@ -152,11 +152,11 @@ test('expired cursors require replay and changed SQL invalidates prior reader', 
   await assert.rejects(view.read(), /Refresh/);
 });
 
-test('outer joins and volatile statements run through the batch engine', async (t) => {
+test('non-equality outer joins and volatile statements run through the batch engine', async (t) => {
   const f = await fixture(t);
   const engine = f.start();
   const query =
-    'SELECT store, COUNT(*) AS n FROM orders LEFT JOIN stores ON store=stores.id GROUP BY store ORDER BY store';
+    'SELECT store, COUNT(*) AS n FROM orders LEFT JOIN stores ON store<=stores.id GROUP BY store ORDER BY store';
   const view = engine.view('outer', query);
   assert.equal((await view.explain()).eligible, false);
   await view.refresh();
@@ -222,4 +222,108 @@ test('two writers cannot commit state based on the same old inputs', async (t) =
   ready.resolve();
   await assert.rejects(pending, /Concurrent/);
   assert.deepEqual(await winner.read(), [{ n: 4n }]);
+});
+
+test('compound joins retain per-column null rules and duplicate matches across restarts', async (t) => {
+  const f = await fixture(t);
+  const locations = join(f.dir, 'locations');
+  const locationSchema = defineSchema([
+    optional('amount', 'long'),
+    required('shop', 'long'),
+    required('city', 'string'),
+  ]);
+  const missing = { amount: null, shop: 2n, city: 'Oslo' };
+  let ice = await (
+    await LocalTable.create(locations, locationSchema)
+  ).append([
+    missing,
+    missing,
+    { amount: null, shop: 1n, city: 'Bergen' },
+    { amount: 300n, shop: 2n, city: 'Berlin' },
+  ]);
+  const conditions = [
+    '(o.store = l.shop AND (l.amount IS NOT DISTINCT FROM o.cents))',
+    'l.amount <=> o.cents AND l.shop = o.store',
+    'o.store = l.shop AND l.amount = o.cents',
+    'l.amount IS NOT DISTINCT FROM o.cents',
+  ];
+  const query = (on) =>
+    `SELECT l.city, COUNT(*) AS n, SUM(o.id) AS ids FROM orders o JOIN locations l
+     ON ${on} WHERE o.id > 0 GROUP BY l.city ORDER BY l.city`;
+  const start = () => {
+    const engine = new Enzyme({ checkpoint: f.checkpoint })
+      .registerDelta('orders', f.orders)
+      .registerIceberg('locations', locations);
+    const views = conditions.map((on, i) => engine.view('v' + i, query(on), { policy: 'incremental' }));
+    return { engine, views };
+  };
+  async function compare(views, strategy) {
+    const batch = new SqlSession();
+    batch.register('orders', deltaSource(await openTable(f.orders)));
+    batch.register('locations', icebergSource(await LocalTable.open(locations)));
+    for (const [i, view] of views.entries()) {
+      const report = await view.refresh();
+      assert.equal(report.strategy, strategy, report.reason);
+      const result = await batch.query(query(conditions[i]));
+      assert.deepEqual(
+        await view.read(),
+        result.rows.map(([city, n, ids]) => ({ city, n, ids })),
+      );
+    }
+  }
+  const first = start();
+  let cursor;
+  try {
+    await compare(first.views, 'full');
+    assert.deepEqual(await first.views[0].read(), [
+      { city: 'Berlin', n: 1n, ids: 2n },
+      { city: 'Oslo', n: 2n, ids: 6n },
+    ]);
+    cursor = (await first.views[0].changes(['city']).read()).cursor;
+  } finally {
+    first.engine.close();
+  }
+  const resumed = start();
+  t.after(() => resumed.engine.close());
+  const added = order(4, 1, null);
+  let delta = await f.delta.append([added, order(5, 3, null)]);
+  ice = await ice.append([{ ...missing, shop: 3n, city: 'Cork' }]);
+  await compare(resumed.views, 'incremental');
+  delta = await delta.overwrite([a, added, order(5, 3, null)]);
+  await ice.deleteWhere(equal('shop', 2n));
+  await compare(resumed.views, 'incremental');
+  const feed = resumed.views[0].changes(['city']);
+  const next = await feed.read(cursor);
+  assert.deepEqual(next.rows.map((r) => [r.city, r._change_type, r.ids]).sort(), [
+    ['Bergen', 'insert', 4n],
+    ['Berlin', 'delete', 2n],
+    ['Cork', 'insert', 5n],
+    ['Oslo', 'delete', 6n],
+  ]);
+  assert.deepEqual(await feed.read(cursor), next);
+  await delta.append([order(6, 1, null)]);
+  const report = await resumed.views[0].refresh();
+  assert.equal(report.rowsRead, 1);
+  assert.equal(report.rowsWritten, 1);
+  assert.deepEqual(await resumed.views[0].read(), [
+    { city: 'Bergen', n: 2n, ids: 10n },
+    { city: 'Cork', n: 1n, ids: 5n },
+  ]);
+});
+
+test('non-equality joins and disjunctions keep batch semantics', async (t) => {
+  const f = await fixture(t);
+  const engine = f.start();
+  for (const on of [
+    'o.store = s.id OR o.id = s.id',
+    'o.store = s.id AND o.id > s.id',
+    'o.store = s.id AND o.id = o.store',
+    'o.store IS DISTINCT FROM s.id',
+  ]) {
+    const q = `SELECT o.id, s.city FROM orders o JOIN stores s ON ${on} ORDER BY o.id, s.city`;
+    const view = engine.view('batch', q);
+    assert.equal((await view.explain()).eligible, false);
+    assert.equal((await view.refresh()).strategy, 'full');
+    await f.compare(view, q);
+  }
 });

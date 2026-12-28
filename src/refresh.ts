@@ -1,8 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { Column, SqlRow, TableProvider } from 'iceberg-sql';
+import { memorySource, type Column, type SqlRow, type TableProvider } from 'iceberg-sql';
 import { analyze, evaluate, session, type Plan } from './plan.js';
 import { scan, type Image, type Load, type Source } from './sources.js';
-import { Groups, keyOf, type Bucket } from './aggregate.js';
+import { Groups, keyOf, keyValue, type Bucket } from './aggregate.js';
 import type { Commit, Meta, Store } from './store.js';
 
 export interface ViewOptions {
@@ -28,6 +28,7 @@ export interface Context {
   name: string;
   sql: string;
   loaders: Map<string, Load>;
+  inputs?: readonly string[];
   options: ViewOptions;
   history: number;
 }
@@ -37,18 +38,58 @@ function unique(columns: readonly Column[]) {
     throw new Error('Give each output column a unique alias');
 }
 
-export async function prepare(ctx: Context, options: RefreshOptions) {
+// The SQL binder resolves aliases, nested queries and CTE shadowing. Pause it at
+// the first reference to each input so opening a view never probes unrelated tables.
+class NeedsInput {
+  constructor(readonly name: string) {}
+}
+
+async function openInputs(ctx: Context, signal: AbortSignal) {
+  const sources = new Map<string, Source>();
+  async function open(name: string) {
+    const source = await ctx.loaders.get(name)!(signal);
+    signal.throwIfAborted();
+    sources.set(name, source);
+  }
+  // A view captures its SQL and registrations. Cache names only, never table handles.
+  if (ctx.inputs) {
+    for (const name of ctx.inputs) await open(name);
+    return sources;
+  }
+  const db = session();
+  for (const name of ctx.loaders.keys()) {
+    db.register(name, {
+      columns: [],
+      snapshotForStatement() {
+        const source = sources.get(name);
+        if (!source) throw new NeedsInput(name);
+        return source.provider;
+      },
+      scan(): never {
+        throw new Error('Input discovery only plans queries');
+      },
+    });
+  }
+  for (;;) {
+    try {
+      await db.explain(ctx.sql, { signal });
+      ctx.inputs = [...sources.keys()];
+      return sources;
+    } catch (error) {
+      if (!(error instanceof NeedsInput)) throw error;
+      await open(error.name);
+    }
+  }
+}
+
+export async function prepare(ctx: Context, options: RefreshOptions, checkpoint?: Meta) {
   const signal: AbortSignal = options.signal ?? new AbortController().signal;
   signal.throwIfAborted();
-  const prior = ctx.store.meta(ctx.name);
-  const sources = new Map<string, Source>();
-  const providers = new Map<string, TableProvider>();
-  for (const [name, load] of ctx.loaders) {
-    const opened = await load(signal);
-    sources.set(name, opened);
-    providers.set(name, opened.provider);
-  }
+  const prior = checkpoint ?? ctx.store.meta(ctx.name);
+  const sources = await openInputs(ctx, signal);
   signal.throwIfAborted();
+  const providers = new Map<string, TableProvider>();
+  for (const [name, source] of sources) providers.set(name, source.provider);
   const { plan, reason } = analyze(ctx.sql, providers);
   const inputs = plan ? plan.tables.map((t) => t.name) : [...sources.keys()];
   const positions = new Map(inputs.map((name) => [name, sources.get(name)!.position]));
@@ -70,15 +111,18 @@ export async function prepare(ctx: Context, options: RefreshOptions) {
         rebuild = 'Source identity or schema changed: ' + name;
         break;
       }
+      if (position.format === 'delta') {
+        if (position.deltaFingerprint && !old.deltaFingerprint) {
+          rebuild = 'Initialize Delta file identity with a full refresh: ' + name;
+          break;
+        }
+        if (old.version === position.version && !isDeepStrictEqual(old, position)) {
+          rebuild = 'Delta snapshot changed at the checkpoint version: ' + name;
+          break;
+        }
+      }
     }
-  const idle =
-    !!plan &&
-    !!prior &&
-    prior.sql === ctx.sql &&
-    !options.full &&
-    ctx.options.policy !== 'full' &&
-    isDeepStrictEqual(prior.positions, positions) &&
-    prior.incremental === !!plan;
+  const idle = !rebuild && !!prior && isDeepStrictEqual(prior.positions, positions);
   if (!idle && prior?.checkOrder && !rebuild) rebuild = 'Verify signed SUM in SQL encounter order';
   const strategy = idle ? 'noop' : rebuild ? 'full' : 'incremental';
   const decision = {
@@ -92,8 +136,14 @@ export async function prepare(ctx: Context, options: RefreshOptions) {
 }
 
 function joinKey(plan: Plan, n: number, row: SqlRow) {
-  const v = row[plan.tables[n]!.join!]!;
-  return v === null ? undefined : keyOf([v]);
+  const values = [];
+  const table = plan.tables[n]!;
+  for (const { index, nullSafe } of table.join) {
+    const value = row[index]!;
+    if (value === null && !nullSafe) return undefined;
+    values.push(keyValue(value, table.columns[index]!.type));
+  }
+  return keyOf(values);
 }
 
 function indexRows(plan: Plan, n: number, rows: readonly SqlRow[]) {
@@ -108,64 +158,115 @@ function indexRows(plan: Plan, n: number, rows: readonly SqlRow[]) {
   return map;
 }
 
+// Removing a large batch by repeated findIndex/splice is quadratic on hot keys.
+// Tally duplicate deletions, then compact survivors in their original order.
+function removeRows(current: SqlRow[], removed: SqlRow[]) {
+  if (removed.length === 1) {
+    const at = current.findIndex((row) => isDeepStrictEqual(row, removed[0]));
+    if (at < 0) throw new Error('Unmatched join input deletion');
+    current.splice(at, 1);
+    return;
+  }
+  const counts = new Map<string, number>();
+  for (const row of removed) {
+    const key = keyOf(row, true);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  let keep = 0;
+  for (const row of current) {
+    const key = keyOf(row, true);
+    const count = counts.get(key);
+    if (!count) current[keep++] = row;
+    else if (count === 1) counts.delete(key);
+    else counts.set(key, count - 1);
+  }
+  if (counts.size) throw new Error('Unmatched join input deletion');
+  current.length = keep;
+}
+
 // Apply dL against old R, then dR against new L. A pair added in the same
 // refresh is counted exactly once, including duplicate rows in either input.
 async function applyImages(ctx: Context, plan: Plan, deltas: Image[][], prior: Meta, signal: AbortSignal) {
   const groups = new Groups(plan, ctx.name, ctx.store, prior.size);
   const members: Commit['members'] = new Map();
+  async function project(n: number, batch: SqlRow[], matches: SqlRow[], sign: number) {
+    if (!batch.length || (plan.tables.length === 2 && !matches.length && !plan.tables[n]!.preserved)) return;
+    const inputs = n === 0 ? [batch, matches] : [matches, batch];
+    const projection = await evaluate(plan, plan.projection, inputs, signal);
+    for (const row of projection.rows) groups.add(row, sign);
+  }
   for (const [n, images] of deltas.entries()) {
+    if (!images.length) continue;
     const table = plan.tables[n]!;
     const other = plan.tables[1 - n];
-    const changed = new Map<string, SqlRow[]>();
-    if (other) members.set(table.name, changed);
-    for (const sign of [-1, 1]) {
-      const batch = images.filter((img) => img.sign === sign).map((img) => img.row);
-      if (!batch.length) continue;
-      const inputs: SqlRow[][] = [[], []];
-      inputs[n] = batch;
-      if (other) {
-        const keys = indexRows(plan, n, batch);
-        for (const [key, rows] of keys) {
-          const matches = members.get(other.name)?.get(key) ?? ctx.store.members(ctx.name, other.name, key);
-          for (const match of matches) inputs[1 - n]!.push(match);
-          const current = changed.get(key) ?? ctx.store.members(ctx.name, table.name, key);
-          for (const row of rows) {
-            if (sign > 0) current.push(row);
-            else {
-              const at = current.findIndex((v) => isDeepStrictEqual(v, row));
-              if (at < 0) throw new Error('Unmatched join input deletion');
-              current.splice(at, 1);
-            }
-          }
-          changed.set(key, current);
+    const removed: SqlRow[] = [],
+      added: SqlRow[] = [];
+    for (const { row, sign } of images) (sign < 0 ? removed : added).push(row);
+    const oldMatches: SqlRow[] = [],
+      newMatches: SqlRow[] = [];
+    const lostPadding: SqlRow[] = [],
+      gainedPadding: SqlRow[] = [];
+    if (other) {
+      const changed = new Map<string, SqlRow[]>();
+      members.set(table.name, changed);
+      const deletes = indexRows(plan, n, removed);
+      const inserts = indexRows(plan, n, added);
+      for (const key of new Set([...deletes.keys(), ...inserts.keys()])) {
+        const matches = members.get(other.name)?.get(key) ?? ctx.store.members(ctx.name, other.name, key);
+        const current = ctx.store.members(ctx.name, table.name, key);
+        const wasEmpty = current.length === 0;
+        const before = deletes.get(key),
+          after = inserts.get(key);
+        if (before) removeRows(current, before);
+        if (after) for (const row of after) current.push(row);
+        changed.set(key, current);
+        // A preserved row on the opposite side loses its null extension on
+        // the first match and regains it on the last deletion. Evaluate these
+        // rows through SQL too, so WHERE and FILTER see the padded nulls.
+        for (const match of matches) {
+          if (before) oldMatches.push(match);
+          if (after) newMatches.push(match);
+          if (other.preserved && wasEmpty !== (current.length === 0))
+            (wasEmpty ? lostPadding : gainedPadding).push(match);
         }
-        if (!inputs[1 - n]!.length) continue;
       }
-      const projection = await evaluate(plan, plan.projection, inputs, signal);
-      for (const row of projection.rows) groups.add(row, sign);
     }
+    await project(n, removed, oldMatches, -1);
+    await project(1 - n, lostPadding, [], -1);
+    await project(n, added, newMatches, 1);
+    await project(1 - n, gainedPadding, [], 1);
   }
-  groups.finish();
-  return { members, buckets: groups.buckets, size: groups.size, checkOrder: groups.checkOrder };
+  await groups.finish(signal);
+  return {
+    members,
+    buckets: groups.buckets,
+    previous: groups.previous,
+    size: groups.size,
+    checkOrder: groups.checkOrder,
+  };
 }
 
-// Rewrite carryovers and intermediate changes cancel before the join runs.
-function net(images: Image[]) {
-  const rows = new Map<string, { row: SqlRow; weight: number }>();
-  for (const image of images) {
-    const key = keyOf(image.row);
-    const prior = rows.get(key);
+// Cancel rewrite carryovers and intermediate changes while reading the feed.
+class NetChanges {
+  private readonly rows = new Map<string, { row: SqlRow; weight: number }>();
+  add(image: Image) {
+    const key = keyOf(image.row, true);
+    const prior = this.rows.get(key);
     if (prior) prior.weight += image.sign;
-    else rows.set(key, { row: image.row, weight: image.sign });
+    else this.rows.set(key, { row: image.row, weight: image.sign });
   }
-  const delta: Image[] = [];
-  for (const { row, weight } of rows.values())
-    for (let i = 0; i < Math.abs(weight); i++) delta.push({ row, sign: weight > 0 ? 1 : -1 });
-  return delta;
+  images() {
+    const delta: Image[] = [];
+    for (const { row, weight } of this.rows.values())
+      for (let i = 0; i < Math.abs(weight); i++) delta.push({ row, sign: weight > 0 ? 1 : -1 });
+    return delta;
+  }
 }
 
-export async function refresh(ctx: Context, options: RefreshOptions): Promise<Report> {
-  const { plan, positions, prior, signal, sources, decision } = await prepare(ctx, options);
+export async function refresh(ctx: Context, options: RefreshOptions, checkpoint?: Meta): Promise<Report> {
+  const { plan, positions, prior, signal, sources, decision } = await prepare(ctx, options, checkpoint);
+  const pageSize = (size: number) =>
+    plan?.ranking ? Math.max(0, Math.min(plan.ranking.limit, size - plan.ranking.offset)) : size;
   let reason = decision.reason;
   let rowsRead = 0;
   const strict = ctx.options.policy === 'incremental' && !options.full;
@@ -178,7 +279,7 @@ export async function refresh(ctx: Context, options: RefreshOptions): Promise<Re
       reason,
       rowsRead,
       rowsWritten: 0,
-      total: prior.size,
+      total: pageSize(prior.size),
       sources: decision.sources,
     };
   const save = (
@@ -196,14 +297,15 @@ export async function refresh(ctx: Context, options: RefreshOptions): Promise<Re
         ...next,
         sql: ctx.sql,
         positions,
-        order: plan?.order ?? '',
+        order: plan?.ranking ? '' : (plan?.order ?? ''),
+        ...(plan?.ranking && { ranking: plan.ranking }),
         incremental: !!plan,
         checkOrder,
         keys: plan?.grouped
           ? next.columns.filter((_, i) => plan.fields[i]!.op === 'key').map((c) => c.name)
           : [],
       },
-      change,
+      plan?.having ? { ...change, retainHidden: true } : change,
       strategy === 'full',
       ctx.history,
     );
@@ -213,10 +315,20 @@ export async function refresh(ctx: Context, options: RefreshOptions): Promise<Re
       version: saved.version,
       rowsRead,
       rowsWritten: saved.written,
-      total: next.size,
+      total: pageSize(next.size),
       sources: decision.sources,
     };
   };
+  // LIMIT 0 binds the output schema but never evaluates the input expressions.
+  if (plan?.ranking?.limit === 0) {
+    const reuse = decision.strategy === 'incremental' && prior;
+    const columns = reuse ? reuse.columns : (await evaluate(plan, ctx.sql, [], signal)).columns;
+    return save(
+      reuse ? 'incremental' : 'full',
+      { columns, size: 0, inputSize: 0 },
+      { buckets: new Map(), members: new Map() },
+    );
+  }
   if (decision.strategy === 'incremental' && plan && prior) {
     const batches: Image[][] = [];
     let inputSize = prior.inputSize;
@@ -228,11 +340,11 @@ export async function refresh(ctx: Context, options: RefreshOptions): Promise<Re
     let fallback = false;
     for (const table of plan.tables) {
       const source = sources.get(table.name)!;
-      const images: Image[] = [];
+      const images = new NetChanges();
       try {
-        for await (const img of source.changes(prior.positions.get(table.name)!)) {
+        for await (const img of source.changes(prior.positions.get(table.name)!, table.columns)) {
           rowsRead++;
-          images.push(img);
+          images.add(img);
         }
       } catch (error) {
         signal.throwIfAborted();
@@ -245,7 +357,7 @@ export async function refresh(ctx: Context, options: RefreshOptions): Promise<Re
         fallback = true;
         break;
       }
-      const changes = net(images);
+      const changes = images.images();
       count += changes.length;
       for (const item of changes) inputSize += item.sign;
       batches.push(changes);
@@ -290,20 +402,58 @@ export async function refresh(ctx: Context, options: RefreshOptions): Promise<Re
     );
   }
   const { columns } = await evaluate(plan, ctx.sql, [], signal);
-  const rows = await Promise.all(plan.tables.map((t) => scan(sources.get(t.name)!.provider, signal)));
-  const inputSize = rows.reduce((sum, list) => sum + list.length, 0);
-  rowsRead += inputSize;
-  const projection = await evaluate(plan, plan.projection, rows, signal);
-  const groups = new Groups(plan, ctx.name, undefined, 0);
-  for (const row of projection.rows) groups.add(row, 1);
-  groups.finish();
-  if (groups.checkOrder) await evaluate(plan, ctx.sql, rows, signal);
+  const db = session();
   const members: Commit['members'] = new Map();
-  if (plan.tables.length === 2)
-    plan.tables.forEach((t, n) => members.set(t.name, indexRows(plan, n, rows[n]!)));
+  let inputSize = 0;
+  if (plan.tables.length === 1) {
+    const name = plan.tables[0]!.name;
+    const { provider } = sources.get(name)!;
+    db.register(name, {
+      columns: provider.columns,
+      async *scan(request) {
+        // The cost model tracks all input rows before SQL filters. Push down
+        // only the column selection and let the SQL engine apply predicates.
+        for await (const batch of provider.scan({ columns: request.columns, signal })) {
+          inputSize += batch.rowCount;
+          rowsRead += batch.rowCount;
+          yield batch;
+        }
+      },
+    });
+  } else {
+    // Join indexes and change images share the same projected columns.
+    const rows = await Promise.all(
+      plan.tables.map((t) => scan(sources.get(t.name)!.provider, t.columns, signal)),
+    );
+    plan.tables.forEach((t, n) => {
+      const input = rows[n]!;
+      inputSize += input.length;
+      db.register(t.name, memorySource(t.columns, input));
+      members.set(t.name, indexRows(plan, n, input));
+    });
+    rowsRead += inputSize;
+  }
+  const groups = new Groups(plan, ctx.name, undefined, 0);
+  if (typeof db.streamBatches === 'function') {
+    const { batches } = await db.streamBatches(plan.projection, { signal });
+    for await (const batch of batches) {
+      signal.throwIfAborted();
+      for (let i = 0; i < batch.rowCount; i++) {
+        const row = batch.vectors.map((v) => v.get(i));
+        groups.add(row, 1);
+      }
+    }
+  } else {
+    // Earlier iceberg-sql releases expose a single-pass row stream.
+    const { rows } = await db.stream(plan.projection, { signal });
+    for await (const row of rows) groups.add(row, 1);
+  }
+  await groups.finish(signal);
+  const sizeBeforeCheck = inputSize;
+  if (groups.checkOrder) await db.query(ctx.sql, { signal });
   return save(
     'full',
-    { columns, size: groups.size, inputSize },
+    { columns, size: groups.size, inputSize: sizeBeforeCheck },
     { buckets: groups.buckets, members },
     groups.checkOrder,
   );

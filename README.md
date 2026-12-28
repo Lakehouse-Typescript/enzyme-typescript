@@ -1,6 +1,6 @@
 # Enzyme TypeScript — Incremental SQL materialized views
 
-Maintain SQL results across Apache Iceberg and Delta Lake commits. Enzyme saves group totals, join indexes and input versions in SQLite. A refresh reports the strategy it used, the rows it read and the result groups that changed.
+Maintain SQL results across Apache Iceberg and Delta Lake commits. Follow the [top ten shops](docs/views.md#keep-a-ranked-shortlist), track [unmatched orders](docs/views.md#find-unmatched-orders), [count unique buyers](docs/views.md#count-unique-customers) and [compare filtered metrics](docs/views.md#compare-metrics-in-one-view). Enzyme saves group totals, join indexes and input versions in SQLite. A refresh reports the strategy it used, the rows it read and the result groups that changed.
 
 Node.js 22.15+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/enzyme-typescript/blob/main/FEATURES.md) · [Guide](docs/views.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -21,6 +21,8 @@ The first refresh joins Delta orders with Iceberg stores. A new order for 1,500 
 | --- | ---: | ---: |
 | Berlin | 2,500 | 2,500 |
 | Oslo | 1,800 | 3,300 |
+
+The example then tracks two orders for an unregistered shop. A distinct left join lists the shop once. Adding Lyon to the Iceberg table clears both orders from the list in one incremental refresh.
 
 ## Refresh your own view
 

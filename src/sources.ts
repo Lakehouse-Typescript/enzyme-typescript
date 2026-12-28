@@ -1,8 +1,9 @@
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { openTable, type DeltaTable } from 'delta-typescript';
+import { FileStorage, openTable, type ByteRange, type DeltaTable } from 'delta-typescript';
 import { deltaSource } from 'delta-typescript/sql';
 import { LocalTable, type IcebergTable } from 'iceberg-typescript/table';
-import { icebergSource, type TableProvider, type SqlRow, type SqlValue } from 'iceberg-sql';
+import { icebergSource, type Column, type TableProvider, type SqlRow, type SqlValue } from 'iceberg-sql';
 
 export type IcebergInput =
   string | URL | ((signal: AbortSignal) => Promise<IcebergTable<string | undefined>>);
@@ -14,21 +15,20 @@ export interface Position {
   version: bigint | null;
   schema: unknown;
   files?: ReturnType<DeltaTable['files']>;
+  deltaFingerprint?: string;
 }
 export interface Source {
   provider: TableProvider;
   position: Position;
-  changes(from: Position): AsyncIterable<Image>;
+  changes(from: Position, columns: readonly Column[]): AsyncIterable<Image>;
 }
 export type Load = (signal: AbortSignal) => Promise<Source>;
 
-function project(provider: TableProvider, row: object): SqlRow {
-  return provider.columns
-    .filter((c) => !c.hidden)
-    .map((c) => {
-      if (!Object.hasOwn(row, c.name)) throw new Error('Missing change column ' + c.name);
-      return Reflect.get(row, c.name) as SqlValue;
-    });
+function project(columns: readonly Column[], row: object): SqlRow {
+  return columns.map((c) => {
+    if (!Object.hasOwn(row, c.name)) throw new Error('Missing change column ' + c.name);
+    return Reflect.get(row, c.name) as SqlValue;
+  });
 }
 
 export function iceberg(input: IcebergInput): Load {
@@ -41,7 +41,7 @@ export function iceberg(input: IcebergInput): Load {
     return {
       provider,
       position: { format: 'iceberg', id, version, schema: table.schema },
-      async *changes(from) {
+      async *changes(from, columns) {
         if (version === from.version) return;
         if (version === null || table.metadata['format-version'] < 2)
           throw new Error('Iceberg lineage requires bootstrap');
@@ -64,7 +64,7 @@ export function iceberg(input: IcebergInput): Load {
         })) {
           signal.throwIfAborted();
           yield {
-            row: project(provider, change.row),
+            row: project(columns, change.row),
             sign: change.type === 'INSERT' || change.type === 'UPDATE_AFTER' ? 1 : -1,
           };
         }
@@ -73,51 +73,119 @@ export function iceberg(input: IcebergInput): Load {
   };
 }
 
+// Opening a snapshot, verifying its base and reading changes can all request
+// the same immutable log entries. Share bytes only within this one refresh.
+class RefreshStorage extends FileStorage {
+  private readonly log = new Map<string, Uint8Array>();
+  private remaining = 8 * 1024 * 1024;
+
+  override async read(key: string, range?: ByteRange, signal?: AbortSignal) {
+    if (!/^_delta_log\/\d{20}(?:\.json|\.checkpoint\..+)$/.test(key)) return super.read(key, range, signal);
+    signal?.throwIfAborted();
+    const id = range ? key + ':' + range.start + '-' + range.end : key;
+    const cached = this.log.get(id);
+    if (cached) return cached;
+    const bytes = await super.read(key, range, signal);
+    if (bytes.length <= this.remaining && this.log.size < 4096) {
+      this.remaining -= bytes.length;
+      this.log.set(id, bytes);
+    }
+    return bytes;
+  }
+}
+
+// A restored copy can share a UUID and version with a different set of live
+// rows. Delta checkpoints can reorder actions and decode long fields as bigint.
+type DeltaFiles = ReturnType<DeltaTable['files']>;
+function fileIdentity(file: DeltaFiles[number]) {
+  const dv = file.deletionVector;
+  const partitions = Object.keys(file.partitionValues)
+    .sort()
+    .map((key) => [key, file.partitionValues[key]]);
+  return JSON.stringify([
+    file.path,
+    String(file.size),
+    String(file.modificationTime),
+    partitions,
+    dv
+      ? [dv.storageType, dv.pathOrInlineDv, dv.offset ?? null, String(dv.sizeInBytes), String(dv.cardinality)]
+      : null,
+  ]);
+}
+
+function deltaFingerprint(files: DeltaFiles) {
+  const hash = createHash('sha256');
+  for (const entry of files.map(fileIdentity).sort()) hash.update(entry);
+  return hash.digest('hex');
+}
+
 export function delta(input: DeltaInput): Load {
   return async (signal) => {
-    const table = typeof input === 'function' ? await input(signal) : await openTable(input);
+    const table =
+      typeof input === 'function' ? await input(signal) : await openTable(new RefreshStorage(input));
     const provider = deltaSource(table);
-    const cdf = table.metadata.configuration?.['delta.enableChangeDataFeed']?.toLowerCase() === 'true';
+    const { metadata } = table;
+    const cdf = metadata.configuration?.['delta.enableChangeDataFeed']?.toLowerCase() === 'true';
     const position: Position = {
       format: 'delta',
-      id: table.metadata.id,
+      id: metadata.id,
       version: table.version,
-      schema: [table.schema, table.metadata.partitionColumns, table.protocol, table.metadata.configuration],
+      schema: [table.schema, metadata.partitionColumns, table.protocol, metadata.configuration],
     };
-    if (!cdf) position.files = table.files();
+    const files = table.files();
+    if (cdf) position.deltaFingerprint = deltaFingerprint(files);
+    else position.files = files;
     return {
       provider,
       position,
-      async *changes(from) {
-        if (from.version === table.version) return;
+      async *changes(from, columns) {
         if (from.version === null || from.version > table.version) throw new Error('Delta history rewound');
-        if (!cdf) {
-          const prior = from.files;
-          const next = position.files!;
+        if (from.version === table.version) {
           if (
-            !prior ||
-            next.length < prior.length ||
-            !prior.every((f, n) => isDeepStrictEqual(f, next[n])) ||
-            next.some((f) => f.deletionVector) ||
-            new Set(next.map((f) => f.path)).size !== next.length
+            cdf
+              ? from.deltaFingerprint !== position.deltaFingerprint
+              : !isDeepStrictEqual(from.files, position.files)
           )
-            throw new Error('Delta rewrite requires a change feed');
-          const paths = next.slice(prior.length).map((f) => f.path);
-          if (paths.length)
-            for await (const row of table.selectFiles(paths).scan({ signal }))
-              yield { row: project(provider, row), sign: 1 };
+            throw new Error('Delta snapshot changed at the checkpoint version');
           return;
         }
-        if (
-          provider.columns.some((c) =>
-            ['_change_type', '_commit_version', '_commit_timestamp'].includes(c.name),
+        let previous = from.files;
+        if (cdf) {
+          if (
+            provider.columns.some((c) =>
+              ['_change_type', '_commit_version', '_commit_timestamp'].includes(c.name),
+            )
           )
-        )
-          throw new Error('Reserved change feed column');
+            throw new Error('Reserved change feed column');
+          if (!from.deltaFingerprint) throw new Error('Initialize Delta file identity with a full refresh');
+          // atVersion loads snapshot metadata without reading the old data files.
+          const base = await table.atVersion(from.version);
+          signal.throwIfAborted();
+          previous = base.files();
+          if (base.metadata.id !== from.id || deltaFingerprint(previous) !== from.deltaFingerprint)
+            throw new Error('Delta history diverged at the checkpoint version');
+        }
+        // A verified append needs only a scan of the new files. Rewrites and
+        // multi-commit change feeds use Delta's own before and after images.
+        if (
+          previous &&
+          (!cdf || (from.version + 1n === table.version && files.length > previous.length)) &&
+          files.length >= previous.length &&
+          !files.some((f) => f.deletionVector) &&
+          previous.every((f, n) => fileIdentity(f) === fileIdentity(files[n]!)) &&
+          new Set(files.map((f) => f.path)).size === files.length
+        ) {
+          const paths = files.slice(previous.length).map((f) => f.path);
+          if (paths.length)
+            for await (const row of table.selectFiles(paths).scan({ signal }))
+              yield { row: project(columns, row), sign: 1 };
+          return;
+        }
+        if (!cdf) throw new Error('Delta rewrite requires a change feed');
         for await (const row of table.changes(from.version + 1n, table.version)) {
           signal.throwIfAborted();
           yield {
-            row: project(provider, row),
+            row: project(columns, row),
             sign: row._change_type === 'delete' || row._change_type === 'update_preimage' ? -1 : 1,
           };
         }
@@ -126,9 +194,9 @@ export function delta(input: DeltaInput): Load {
   };
 }
 
-export async function scan(provider: TableProvider, signal: AbortSignal) {
+export async function scan(provider: TableProvider, columns: readonly Column[], signal: AbortSignal) {
   const rows: SqlRow[] = [];
-  for await (const batch of provider.scan({ columns: provider.columns.filter((c) => !c.hidden), signal })) {
+  for await (const batch of provider.scan({ columns, signal })) {
     signal.throwIfAborted();
     for (let n = 0; n < batch.rowCount; n++) rows.push(batch.vectors.map((v) => v.get(n)));
   }

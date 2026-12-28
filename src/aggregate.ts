@@ -1,5 +1,5 @@
-import type { SqlRow, SqlValue } from 'iceberg-sql';
-import type { Plan } from './plan.js';
+import { memorySource, type Column, type SqlRow, type SqlValue } from 'iceberg-sql';
+import { session, type Plan } from './plan.js';
 import type { Store } from './store.js';
 
 interface Measure {
@@ -7,6 +7,7 @@ interface Measure {
   sum: bigint;
   positive: bigint;
   values?: Map<bigint | number, number>;
+  distinct?: Map<SqlValue, number>;
 }
 export interface Bucket {
   count: number;
@@ -16,8 +17,12 @@ export interface Bucket {
 }
 
 // Type tags keep strings, numbers, SQL NULL and 64-bit integers distinct.
-export function keyOf(row: SqlRow) {
-  return JSON.stringify(row.map((v) => [typeof v, v === null ? null : String(v)]));
+export function keyOf(row: SqlRow, exact = false) {
+  // A change image includes unprojected doubles. Preserve signed zero there
+  // so cancellation and exact deletion of a stored join member agree.
+  return JSON.stringify(
+    row.map((v) => [typeof v, v === null ? null : exact && Object.is(v, -0) ? '-0' : String(v)]),
+  );
 }
 
 function empty(plan: Plan, values: SqlRow): Bucket {
@@ -29,16 +34,36 @@ function empty(plan: Plan, values: SqlRow): Bucket {
   };
 }
 
+// Only the first copy and the last retraction change a DISTINCT result.
+function adjust<T>(counts: Map<T, number>, value: T, sign: number) {
+  const before = counts.get(value) ?? 0;
+  const after = before + sign;
+  if (after < 0) throw new Error('Unmatched aggregate value deletion');
+  if (after === 0) counts.delete(value);
+  else counts.set(value, after);
+  return before === 0 || after === 0;
+}
+
+// SQL treats equal integers as one key. Use the column's native representation
+// so existing INTEGER and BIGINT checkpoints keep their original keys.
+export function keyValue(value: SqlValue, type: Column['type'] = 'bigint') {
+  if (type === 'bigint' && typeof value === 'number') return BigInt(value);
+  if (type === 'integer' && typeof value === 'bigint' && Number.isSafeInteger(Number(value)))
+    return Number(value);
+  return value;
+}
+
 export class Groups {
   checkOrder = false;
   readonly buckets = new Map<string, Bucket>();
+  readonly previous = new Map<string, readonly SqlRow[]>();
   constructor(
     private readonly plan: Plan,
     private readonly name: string,
     private readonly store: Store | undefined,
     public size: number,
   ) {
-    if (!store && plan.grouped && !plan.fields.some((f) => f.op === 'key')) {
+    if (!store && plan.grouped && !plan.keys.length) {
       this.buckets.set(
         '[]',
         empty(
@@ -50,32 +75,39 @@ export class Groups {
   }
   add(row: SqlRow, sign: number) {
     const plan = this.plan;
-    const key = keyOf(row.filter((_, n) => plan.fields[n]!.op === 'key'));
+    const key = keyOf(plan.keys.map(({ index, type }) => keyValue(row[index]!, type)));
     let group = this.buckets.get(key);
     if (!group) {
-      group = this.store?.bucket(this.name, key) ?? empty(plan, row);
+      group = this.store?.bucket(this.name, key, !!plan.having) ?? empty(plan, row);
+      if (this.store && group.rows.length) this.previous.set(key, group.rows);
       this.buckets.set(key, group);
     }
     group.count += sign;
     for (const [n, field] of plan.fields.entries()) {
       const v = row[n]!;
       if (field.op === 'key' || v === null) continue;
+      const extra = field.extra;
+      if (extra?.some((i) => row[plan.fields.length + i] === null)) continue;
       const stat = group.measures[n]!;
+      const extremum = field.op === 'min' || field.op === 'max';
+      if (field.distinct && !extremum) {
+        const value = extra
+          ? keyOf([keyValue(v), ...extra.map((i) => keyValue(row[plan.fields.length + i]!))])
+          : keyValue(v);
+        if (!adjust((stat.distinct ??= new Map()), value, sign)) continue;
+      }
       stat.count += BigInt(sign);
       if (field.op === 'count') continue;
       if (typeof v !== 'number' && typeof v !== 'bigint') throw new TypeError('Expected integer measure');
-      if (field.op === 'min' || field.op === 'max') {
-        const counts = (stat.values ??= new Map());
-        const count = (counts.get(v) ?? 0) + sign;
-        if (count === 0) counts.delete(v);
-        else counts.set(v, count);
+      if (extremum) {
+        adjust((stat.values ??= new Map()), v, sign);
       } else {
         stat.sum += BigInt(v) * BigInt(sign);
         if (v > 0) stat.positive += BigInt(v) * BigInt(sign);
       }
     }
   }
-  finish() {
+  async finish(signal: AbortSignal) {
     for (const [key, group] of this.buckets) {
       this.size -= group.rows.length;
       if (group.count < 0) throw new Error('Unmatched row deletion');
@@ -109,5 +141,32 @@ export class Groups {
         ];
       this.size += group.rows.length;
     }
+    const { having } = this.plan;
+    if (!having || !this.buckets.size) return;
+    // Cap extra copies even when bootstrap touches every group.
+    const groups: Bucket[] = [];
+    const filter = async () => {
+      signal.throwIfAborted();
+      const candidates = groups.map((group, index) => [index, ...group.rows[0]!]);
+      const db = session();
+      db.register('totals', memorySource([{ name: 'idx', type: 'integer' }, ...having.columns], candidates));
+      const { rows } = await db.query('SELECT idx FROM totals WHERE ' + having.condition, { signal });
+      const visible = new Set(rows.map((row) => row[0]));
+      for (const [index, group] of groups.entries()) {
+        if (!visible.has(index)) {
+          group.rows = [];
+          this.size--;
+        } else if (having.outputCount < having.columns.length) {
+          group.rows = [group.rows[0]!.slice(0, having.outputCount)];
+        }
+      }
+      groups.length = 0;
+    };
+    for (const group of this.buckets.values()) {
+      if (!group.rows.length) continue;
+      groups.push(group);
+      if (groups.length === 4096) await filter();
+    }
+    if (groups.length) await filter();
   }
 }

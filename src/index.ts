@@ -44,13 +44,27 @@ export class MaterializedView {
     return (await prepare(this.ctx, options)).decision;
   }
   refresh(options: RefreshOptions = {}): Promise<Report> {
-    const run = () => refresh(this.ctx, options);
+    return this.enqueue(() => refresh(this.ctx, options));
+  }
+  private enqueue<T>(run: () => Promise<T>) {
     const next = this.running.then(run, run);
     this.running = next.then(
       () => undefined,
       () => undefined,
     );
     return next;
+  }
+  private replay(cursor?: Cursor, options: RefreshOptions = {}) {
+    const resume = cursor === undefined ? undefined : { ...cursor };
+    return this.enqueue(async () => {
+      options.signal?.throwIfAborted();
+      const { store, name, sql } = this.ctx;
+      // Validate before refreshing. A refresh can prune the oldest retained
+      // changes, so keep them here and read only the new tail afterwards.
+      const prior = resume && store.snapshot(name, sql, resume);
+      await refresh(this.ctx, options, prior?.meta);
+      return store.snapshot(name, sql, prior?.meta, prior?.updates);
+    });
   }
   private async result(signal?: AbortSignal) {
     const { meta, updates } = this.ctx.store.snapshot(this.ctx.name, this.ctx.sql);
@@ -73,8 +87,7 @@ export class MaterializedView {
     return {
       id: JSON.stringify(['enzyme-changes', this.id, fields]),
       read: async (cursor?: Cursor) => {
-        await this.refresh();
-        const { meta, updates } = this.ctx.store.snapshot(this.ctx.name, this.ctx.sql, cursor);
+        const { meta, updates } = await this.replay(cursor);
         if (meta.keys.length !== fields.length || !fields.every((key) => meta.keys.includes(key)))
           throw new Error('Use all projected grouping columns as merge keys');
         if (
@@ -102,8 +115,7 @@ export class MaterializedView {
   }
   /** Replay updates after a consumer's last successfully committed version. */
   async poll(cursor?: Cursor, options: RefreshOptions = {}) {
-    await this.refresh(options);
-    const { meta, updates } = this.ctx.store.snapshot(this.ctx.name, this.ctx.sql, cursor);
+    const { meta, updates } = await this.replay(cursor, options);
     const { generation, version } = meta;
     return {
       cursor: { generation, version },

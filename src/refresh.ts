@@ -111,6 +111,15 @@ export async function prepare(ctx: Context, options: RefreshOptions, checkpoint?
         rebuild = 'Source identity or schema changed: ' + name;
         break;
       }
+      // A mapping edit can reinterpret earlier files without field IDs
+      // while leaving the snapshot and its change feed untouched.
+      if (position.format === 'iceberg' && old.icebergNameMapping !== position.icebergNameMapping) {
+        rebuild =
+          old.icebergNameMapping === undefined
+            ? 'Initialize Iceberg name mapping with a full refresh: ' + name
+            : 'Iceberg name mapping changed: ' + name;
+        break;
+      }
       if (position.format === 'delta') {
         if (position.deltaFingerprint && !old.deltaFingerprint) {
           rebuild = 'Initialize Delta file identity with a full refresh: ' + name;

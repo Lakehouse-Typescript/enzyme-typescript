@@ -14,6 +14,8 @@ export interface Position {
   id: string;
   version: bigint | null;
   schema: unknown;
+  // Null records a table without a mapping. Older checkpoints omit this field.
+  icebergNameMapping?: string | null;
   files?: ReturnType<DeltaTable['files']>;
   deltaFingerprint?: string;
 }
@@ -40,7 +42,13 @@ export function iceberg(input: IcebergInput): Load {
     if (!id) throw new Error('Iceberg views require table identity');
     return {
       provider,
-      position: { format: 'iceberg', id, version, schema: table.schema },
+      position: {
+        format: 'iceberg',
+        id,
+        version,
+        schema: table.schema,
+        icebergNameMapping: table.metadata.properties?.['schema.name-mapping.default'] ?? null,
+      },
       async *changes(from, columns) {
         if (version === from.version) return;
         if (version === null || table.metadata['format-version'] < 2)

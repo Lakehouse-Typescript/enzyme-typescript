@@ -9,6 +9,7 @@ Create an `Enzyme` instance, register all required inputs, then call `view(name,
 Use a local directory, a file URL, or an async loader that accepts an abort signal and returns a fresh table handle. Give each input a distinct SQL identifier. Use `refresh({ signal })` to cancel a running update.
 
 - Iceberg v2 and v3 tables supply file-level before and after images. Matching rows cancel during file rewrites. Keep the last processed snapshot and the intervening lineage for incremental reads.
+- For imported files that use column names, Enzyme saves the Iceberg `schema.name-mapping.default` property with each source position. A change to this property can point a column at a different value in existing files. Automatic refresh rebuilds the view even when the snapshot ID stays the same. Other property edits alone keep the saved result.
 - Delta tables with change data feed supply inserts, deletes and both update images. Enzyme checks the active files at the saved version before replay, so a restored copy with a different history triggers a rebuild. With ordinary Delta append logs, Enzyme verifies the old file prefix and reads the new suffix.
 - For a new source identity, changed schema or expired history, the automatic policy rebuilds the view from current data.
 
@@ -201,6 +202,8 @@ Reopen the checkpoint and register the inputs under their original names. `read(
 Single-table bootstrap requests the columns the query needs and accumulates projected batches as they arrive. Joins keep the supported scalar columns for later matches and deletions. Budget memory for groups, value frequencies and join indexes during bootstrap, changed rows and matching keys during updates, and the result when reading. SQLite stores one index entry per join key and the matching rows on each side.
 
 For Delta change feeds, retain the transaction log through the saved base version. Verification reads snapshot metadata before applying the new images. Local paths and file URLs share up to 8 MiB of immutable log entries within one refresh. Custom loaders manage their own storage. Checkpoints created before Delta file verification upgrade on the first automatic rebuild. With strict incremental policy, run `await view.refresh({ full: true })` once to initialize verification. Previously batch-computed queries that now qualify for incremental refresh can use the same upgrade step.
+
+Older Iceberg checkpoints need one full refresh to save the current name mapping, including tables that use field IDs exclusively. Automatic refresh performs this upgrade. With strict incremental policy, call `await view.refresh({ full: true })` once for the upgrade and after each mapping change. The last committed result remains available until the refresh succeeds.
 
 `poll(cursor)` validates your position before loading inputs and returns a new cursor plus replacements for affected keys. An empty row array removes a group. Save the cursor after accepting the rows. Call `poll()` to read the current view. The checkpoint retains 128 versions of changes by default. Set `history` in the engine options to tune this. A full refresh with identical inputs, state metadata and output keeps the same cursor. After a definition change, schema change or expired cursor, replay the current view and reconcile downstream tables.
 

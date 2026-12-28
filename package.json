@@ -8,7 +8,8 @@
     "incremental-view-maintenance",
     "sql",
     "lakehouse",
-    "materialized-views"
+    "materialized-views",
+    "typescript"
   ],
   "license": "Apache-2.0",
   "repository": {

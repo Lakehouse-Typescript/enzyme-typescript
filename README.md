@@ -2,9 +2,11 @@
 
 Maintain SQL results across Apache Iceberg and Delta Lake commits. Enzyme saves group totals, join indexes and input versions in SQLite. A refresh reports the strategy it used, the rows it read and the result groups that changed.
 
-Node.js 22.15+ · [Features](https://github.com/Lakehouse-Typescript/enzyme-typescript/blob/main/FEATURES.md) · [Guide](docs/views.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/enzyme-typescript/blob/main/FEATURES.md) · [Guide](docs/views.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
-## Run a mixed-table view
+<a id="run-a-mixed-table-view"></a>
+
+## Quick start
 
 Run the [orders example](examples/orders.mjs) from this checkout.
 

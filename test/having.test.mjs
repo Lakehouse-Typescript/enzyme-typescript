@@ -124,7 +124,7 @@ test('complex HAVING expressions use the full SQL path and keep their results', 
   const { start, compare } = await fixture(t, [sale(1n, 30n)]);
   const db = start();
   t.after(() => db.close());
-  const sql = 'SELECT shop FROM orders GROUP BY shop HAVING SUM(cents * 2) > 30';
+  const sql = 'SELECT shop FROM orders GROUP BY shop HAVING SUM(ABS(cents)) > 10';
   const view = db.view('complex', sql);
   assert.equal((await view.explain()).eligible, false);
   assert.equal((await view.refresh()).strategy, 'full');

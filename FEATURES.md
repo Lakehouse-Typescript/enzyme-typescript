@@ -6,6 +6,7 @@
 | [Maintain SQL](docs/views.md#incremental-sql) | `view`, `explain`, `refresh`, `read` | Apply inserts, updates and deletes to projections, unique rows, grouped aggregates and joins on [one or more keys](docs/views.md#match-stores-within-each-tenant). |
 | [Find unmatched orders](docs/views.md#find-unmatched-orders) | `LEFT JOIN`, `RIGHT JOIN`, `FULL JOIN`, `SELECT DISTINCT` | Follow orders as their first matching shop arrives and their last match disappears. |
 | [Compare metrics](docs/views.md#compare-metrics-in-one-view) | `FILTER (WHERE …)` | Give each aggregate its own condition and keep groups with zero matching orders. |
+| [Calculate line totals](docs/views.md#calculate-line-totals) | `SUM(price * quantity)`, `AVG(price * quantity)` | Apply integer prices, discounts and quantities to changed rows and retract earlier amounts after corrections. |
 | [Track a sales threshold](docs/views.md#track-a-sales-threshold) | `HAVING` | Publish groups when they qualify, withdraw them after refunds and keep their totals across restarts. |
 | [Keep a ranked shortlist](docs/views.md#keep-a-ranked-shortlist) | `ORDER BY`, `LIMIT`, `OFFSET` | Promote the next qualifying group from the checkpoint and publish changes to the selected page. |
 | [Count unique customers](docs/views.md#count-unique-customers) | `COUNT(DISTINCT customer)`, `COUNT(DISTINCT tenant, customer)` | Count buyers across tenants through duplicate orders, deletes and checkpoint restarts. |

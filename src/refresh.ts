@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { memorySource, type Column, type SqlRow, type TableProvider } from 'iceberg-sql';
+import { getSqlErrorCode, memorySource, type Column, type SqlRow, type TableProvider } from 'iceberg-sql';
 import { analyze, evaluate, session, type Plan } from './plan.js';
 import { scan, type Image, type Load, type Source } from './sources.js';
 import { Groups, keyOf, keyValue, type Bucket } from './aggregate.js';
@@ -187,13 +187,30 @@ function removeRows(current: SqlRow[], removed: SqlRow[]) {
 // Apply dL against old R, then dR against new L. A pair added in the same
 // refresh is counted exactly once, including duplicate rows in either input.
 async function applyImages(ctx: Context, plan: Plan, deltas: Image[][], prior: Meta, signal: AbortSignal) {
-  const groups = new Groups(plan, ctx.name, ctx.store, prior.size);
+  let groups = new Groups(plan, ctx.name, ctx.store, prior.size);
   const members: Commit['members'] = new Map();
-  async function project(n: number, batch: SqlRow[], matches: SqlRow[], sign: number) {
-    if (!batch.length || (plan.tables.length === 2 && !matches.length && !plan.tables[n]!.preserved)) return;
-    const inputs = n === 0 ? [batch, matches] : [matches, batch];
+  let verifyPairs = false;
+  async function accumulate(inputs: SqlRow[][], sign: number) {
     const projection = await evaluate(plan, plan.projection, inputs, signal);
     for (const row of projection.rows) groups.add(row, sign);
+  }
+  async function project(n: number, batch: SqlRow[], matches: SqlRow[], sign: number) {
+    if (
+      verifyPairs ||
+      !batch.length ||
+      (plan.tables.length === 2 && !matches.length && !plan.tables[n]!.preserved)
+    )
+      return;
+    const inputs = n === 0 ? [batch, matches] : [matches, batch];
+    try {
+      await accumulate(inputs, sign);
+    } catch (error) {
+      // New left rows can temporarily meet old right rows. Their product
+      // may overflow even when both committed versions fit.
+      if (getSqlErrorCode(error) !== 'NUMERIC_OUT_OF_RANGE' || !deltas[0]?.length || !deltas[1]?.length)
+        throw error;
+      verifyPairs = true;
+    }
   }
   for (const [n, images] of deltas.entries()) {
     if (!images.length) continue;
@@ -235,6 +252,28 @@ async function applyImages(ctx: Context, plan: Plan, deltas: Image[][], prior: M
     await project(1 - n, lostPadding, [], -1);
     await project(n, added, newMatches, 1);
     await project(1 - n, gainedPadding, [], 1);
+  }
+  if (verifyPairs) {
+    // Discard intermediate contributions. Re-evaluate only the affected
+    // keys with each side pinned to the same version of the join.
+    groups = new Groups(plan, ctx.name, ctx.store, prior.size);
+    const keys = new Set([...members.values()].flatMap((index) => [...index.keys()]));
+    for (const sign of [-1, 1]) {
+      const inputs = plan.tables.map((table, n) => {
+        const rows: SqlRow[] = [];
+        const changed = sign > 0 ? members.get(table.name) : undefined;
+        for (const key of keys) {
+          const group = changed?.get(key) ?? ctx.store.members(ctx.name, table.name, key);
+          for (const row of group) rows.push(row);
+        }
+        // Ordinary equality leaves null keys outside the join index.
+        if (table.preserved)
+          for (const image of deltas[n]!)
+            if (image.sign === sign && joinKey(plan, n, image.row) === undefined) rows.push(image.row);
+        return rows;
+      });
+      await accumulate(inputs, sign);
+    }
   }
   await groups.finish(signal);
   return {

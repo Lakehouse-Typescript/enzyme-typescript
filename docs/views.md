@@ -72,6 +72,25 @@ ORDER BY shop
 
 Use `WHERE` for conditions shared by every metric. A filter contributes to its aggregate only when its condition is true. For example, `COUNT(DISTINCT customer) FILTER (WHERE paid)` counts each paying customer once.
 
+### Calculate line totals
+
+Compute revenue from unit prices and quantities as sales arrive. This view shows shops with at least 10,000 cents in paid sales. A return uses a negative quantity.
+
+```sql
+SELECT shop,
+       SUM((price - discount) * quantity) AS revenue,
+       AVG((price - discount) * quantity) AS mean_line
+FROM orders
+WHERE paid
+GROUP BY shop
+HAVING revenue >= 10000
+ORDER BY revenue DESC, shop
+```
+
+Use integer columns and literals, parentheses, unary signs, addition, subtraction and multiplication in `SUM` and `AVG`. A correction retracts the previous line amount and adds the replacement. SQL evaluates each expression with its original integer width and skips null results. A value outside the supported range leaves the previous checkpoint available for a retry.
+
+These expressions also work in filtered aggregates, joins and measures used only in `HAVING`. Decimal, floating-point and computed `DISTINCT` measures use full SQL evaluation. For an existing batch view, run `refresh({ full: true })` once to initialize the new state and start the grouped feed with a fresh cursor.
+
 ### Track a sales threshold
 
 Use `HAVING` to publish shops once they reach a sales target. This view shows the total for each shop with at least two buyers and 10,000 cents in sales.

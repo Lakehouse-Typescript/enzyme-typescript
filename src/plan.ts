@@ -6,6 +6,8 @@ export type Operator = 'key' | 'sum' | 'avg' | 'count' | 'min' | 'max';
 interface Field {
   op: Operator;
   ref: string;
+  // A computed measure projects SQL and binds each input separately.
+  operands?: string[];
   // Offsets after the result fields for the remaining arguments of COUNT(a, b, ...).
   extra?: number[];
   distinct?: boolean;
@@ -154,13 +156,43 @@ function parse(sql: string, sources: Map<string, TableProvider>): Plan {
   }
   const extraRefs: string[] = [];
   const extraIndex = new Map<string, number>();
+  function integerMeasure(op: 'sum' | 'avg'): Field {
+    const start = i;
+    const operands = new Set<string>();
+    // Check just the grammar here. SQL owns precedence, nulls and overflow
+    // for both snapshot rows and before/after images.
+    function arithmetic() {
+      do {
+        const signs = i;
+        while (peek() === '+' || peek() === '-') i++;
+        if (take('(')) {
+          arithmetic();
+          need(')');
+        } else if (/^\d+$/.test(peek())) {
+          const negative = i > signs && tokens[i - 1] === '-';
+          const literal = BigInt(peek()) * (negative ? -1n : 1n);
+          // The SQL engine promotes larger integer literals to DECIMAL.
+          requirePlan(BigInt.asIntN(64, literal) === literal, 'Decimal measures use batch evaluation');
+          i++;
+        } else operands.add(ref());
+      } while (take('+') || take('-') || take('*'));
+    }
+    arithmetic();
+    // Preserve the existing checkpoint layout when SELECT and HAVING
+    // spell the same unquoted reference with different case or spaces.
+    const value = tokens.slice(start, i).join(' ').replaceAll(' . ', '.');
+    return { op, distinct: false, ref: value, operands: [...operands] };
+  }
   function expression(): Field {
     const op = peek() as Operator;
     let field: Field;
     if (['sum', 'avg', 'count', 'min', 'max'].includes(op) && tokens[i + 1] === '(') {
       i += 2;
       const distinct = take('distinct');
-      field = { op, distinct, ref: !distinct && op === 'count' && take('*') ? '*' : ref() };
+      field =
+        !distinct && (op === 'sum' || op === 'avg')
+          ? integerMeasure(op)
+          : { op, distinct, ref: !distinct && op === 'count' && take('*') ? '*' : ref() };
       if (op === 'count' && field.ref !== '*') {
         while (take(',')) {
           const name = ref();
@@ -340,10 +372,15 @@ function parse(sql: string, sources: Map<string, TableProvider>): Plan {
   const keyColumns: Plan['keys'] = [];
   for (const [index, field] of fields.entries()) {
     if (field.ref === '*') continue;
+    if (field.op !== 'key' && field.op !== 'count') {
+      for (const input of field.operands ?? [field.ref]) {
+        const { type } = resolve(input);
+        requirePlan(type === 'integer' || type === 'bigint', 'Exact incremental measures use integer inputs');
+      }
+      continue;
+    }
     const { type } = resolve(field.ref);
     if (field.op === 'key') keyColumns.push({ index, type });
-    if (field.op !== 'key' && field.op !== 'count')
-      requirePlan(type === 'integer' || type === 'bigint', 'Exact incremental measures use integer inputs');
     if (field.op === 'key' || field.distinct)
       requirePlan(type !== 'double', 'Floating-point keys require batch evaluation');
     for (const offset of field.extra ?? []) {

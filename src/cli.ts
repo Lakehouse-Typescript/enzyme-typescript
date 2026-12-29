@@ -11,9 +11,12 @@ Aliases: enzyme-ts, enzyme-typescript
   refresh    Commit an incremental update or bootstrap the view
   read       Read the last successful result
 
-  --full     Rebuild from current inputs during refresh
-  -h, --help
-  -v, --version
+  --full         Rebuild from current inputs during refresh
+  -h, --help     Show this help
+  -v, --version  Print the package version
+
+Example:
+  enzyme explain view.json
 
 Paths in the JSON file are relative to that file. Integers wider than
 the JavaScript safe range and other bigint values print as decimal strings.`;
@@ -75,6 +78,8 @@ async function main() {
   }
 }
 main().catch((err: unknown) => {
-  console.error(err instanceof Error ? err.message : err);
+  if (err instanceof Error && 'code' in err && err.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION') {
+    console.error(err.message.split('. To specify a positional argument')[0] + '\nRun enzyme --help for usage.');
+  } else console.error(err instanceof Error ? err.message : err);
   process.exitCode = 1;
 });

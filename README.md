@@ -1,6 +1,6 @@
-# Enzyme TypeScript — Incremental SQL materialized views
+# Enzyme TypeScript
 
-Maintain SQL results across Apache Iceberg and Delta Lake commits. Follow the [top ten shops](docs/views.md#keep-a-ranked-shortlist), track [unmatched orders](docs/views.md#find-unmatched-orders), [count unique buyers](docs/views.md#count-unique-customers) and [compare filtered metrics](docs/views.md#compare-metrics-in-one-view). Enzyme saves group totals, join indexes and input versions in SQLite. A refresh reports the strategy it used, the rows it read and the result groups that changed.
+Enzyme keeps SQL materialized views in sync with Apache Iceberg and Delta Lake tables. It saves group totals, join indexes and table versions in SQLite. Each refresh tells you which strategy it used, how many rows it read and which groups changed.
 
 Node.js 22.15+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/enzyme-typescript/blob/main/FEATURES.md) · [Guide](docs/views.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -8,25 +8,25 @@ Node.js 22.15+ · [Quick start](#quick-start) · [Features](https://github.com/L
 
 ## Quick start
 
-Run the [orders example](examples/orders.mjs) from this checkout.
+Run the [orders example](examples/orders.mjs) from the repository root to see how one sale changes the ranking of two cities.
 
 ```sh
 npm ci
 npm run example
 ```
 
-The first refresh joins Delta orders with Iceberg stores. A new order for 1,500 cents moves Oslo into first place. The second refresh reads one change and updates one group.
+The first refresh joins Delta orders with Iceberg stores. The next refresh reads a single 1,500-cent order for Oslo and updates just that city’s total.
 
-| City | First refresh | Second refresh |
+| City | First refresh (cents) | Second refresh (cents) |
 | --- | ---: | ---: |
 | Berlin | 2,500 | 2,500 |
 | Oslo | 1,800 | 3,300 |
 
-The example then tracks two orders for an unregistered shop. A distinct left join lists the shop once. Adding Lyon to the Iceberg table clears both orders from the list in one incremental refresh.
+Two more orders arrive before Lyon registers as a shop. A `LEFT JOIN` with `DISTINCT` lists the shop once. Add Lyon to the Iceberg table and the next refresh matches both orders.
 
 ## Refresh your own view
 
-Use an existing Delta table with change data feed enabled and an Iceberg v2 or v3 table. Store the checkpoint alongside your application data.
+Use a Delta `orders` table with change data feed enabled and an Iceberg v2 or v3 `shops` table. The query joins `orders.shop` to `shops.id` and sums `orders.cents` by city. Keep `views.sqlite` with your application data.
 
 ```ts
 import { Enzyme } from 'enzyme-typescript';
@@ -48,6 +48,10 @@ try {
 }
 ```
 
+## Guides
+
+Follow the [top ten shops](docs/views.md#keep-a-ranked-shortlist), track [unmatched orders](docs/views.md#find-unmatched-orders), [count unique buyers](docs/views.md#count-unique-customers) or [compare filtered metrics](docs/views.md#compare-metrics-in-one-view).
+
 [Refresh policies](docs/views.md#choose-a-refresh-policy) · [REST catalog](docs/views.md#use-a-rest-catalog) · [Lakeflow and Reyden](docs/views.md#publish-and-query-results) · [CLI](docs/views.md#command-line)
 
-This independent implementation takes inspiration from the [Enzyme paper](https://arxiv.org/abs/2603.27775).
+This independent implementation draws on the [Enzyme paper](https://arxiv.org/abs/2603.27775).

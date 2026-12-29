@@ -212,7 +212,7 @@ Older Iceberg checkpoints need one full refresh to save the current name mapping
 Build the matching Lakeflow and Reyden checkouts and install their local archives. Pass the same `sales` view from the quick start to both consumers.
 
 ```ts
-import { Pipeline } from 'lakeflow-typescript';
+import { Pipeline } from 'lakeflow';
 import { Reyden } from 'reyden-typescript';
 
 const pipeline = new Pipeline('daily', { checkpoint: './pipeline.sqlite' });
@@ -228,7 +228,7 @@ To publish the grouped output to a dedicated, initially empty Delta table, use e
 
 ```ts
 import { openTable } from 'delta-typescript';
-import { mergeDelta } from 'lakeflow-typescript/delta';
+import { mergeDelta } from 'lakeflow/delta';
 
 const publish = new Pipeline('publish', { checkpoint: './pipeline.sqlite' });
 const keys = ['city'];
@@ -238,7 +238,7 @@ await publish.deliver('sales-delta', feed, async rows =>
   mergeDelta(await openTable('./city-sales'), rows, keys));
 ```
 
-Use `mergeIceberg` from `lakeflow-typescript/iceberg` with a fresh local or REST table handle for Iceberg. The connector emits inserts, updated values and complete delete images. Delivery retries can repeat a batch. Both merge helpers reconcile by key. When rebuilding from a new cursor, initialize a fresh destination or reconcile the complete output.
+Use `mergeIceberg` from `lakeflow/iceberg` with a fresh local or REST table handle for Iceberg. The connector emits inserts, updated values and complete delete images. Delivery retries can repeat a batch. Both merge helpers reconcile by key. When rebuilding from a new cursor, initialize a fresh destination or reconcile the complete output.
 
 ## Command line
 

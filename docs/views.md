@@ -1,6 +1,10 @@
 # Maintain a SQL view
 
-[Quick start](../README.md) · [Working example](../examples/orders.mjs)
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md)
+
+[Register inputs](#register-inputs) · [Use a REST catalog](#use-a-rest-catalog) · [Incremental SQL](#incremental-sql) · [Choose a refresh policy](#choose-a-refresh-policy) · [Restore a view](#restore-a-view) · [Publish and query results](#publish-and-query-results) · [Command line](#command-line) · [Development](#development)
+
+[Working example](../examples/orders.mjs)
 
 ## Register inputs
 

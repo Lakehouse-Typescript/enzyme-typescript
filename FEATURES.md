@@ -1,5 +1,7 @@
 # Enzyme features
 
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line)
+
 | Task | API | Behavior |
 | --- | --- | --- |
 | [Follow tables](docs/views.md#register-inputs) | `registerIceberg`, `registerIcebergCatalog`, `registerDelta` | Pin input versions, follow Iceberg snapshot ancestry and Delta change data, and detect table replacement. |

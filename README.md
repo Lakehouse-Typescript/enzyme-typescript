@@ -12,7 +12,7 @@ Run the [orders example](examples/orders.mjs) from the repository root to see ho
 
 ```sh
 npm ci
-npm run example
+npm run demo
 ```
 
 The first refresh joins Delta orders with Iceberg stores. The next refresh reads a single 1,500-cent order for Oslo and updates just that city’s total.
@@ -56,7 +56,18 @@ For your own view definition, run `node dist/cli.js explain view.json` to see th
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `enzyme` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `enzyme`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `enzyme` from that project.
 
 ```sh
 npm install

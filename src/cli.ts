@@ -13,7 +13,7 @@ Aliases: enzyme-ts, enzyme-typescript
 
   --full         Rebuild from current inputs during refresh
   -h, --help     Show this help
-  -v, --version  Print the package version
+  -v, --version  Print the installed version
 
 Example:
   enzyme explain view.json

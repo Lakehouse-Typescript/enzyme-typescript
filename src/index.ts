@@ -181,3 +181,7 @@ export class Enzyme {
     this.store.close();
   }
 }
+
+export type RefreshPlan = Awaited<ReturnType<MaterializedView['explain']>>;
+export type ViewChangeSource = ReturnType<MaterializedView['changes']>;
+export type PollResult = Awaited<ReturnType<MaterializedView['poll']>>;

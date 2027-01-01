@@ -2,7 +2,7 @@
 
 Enzyme keeps SQL materialized views in sync with Apache Iceberg and Delta Lake tables. It saves group totals, join indexes and table versions in SQLite. Each refresh tells you which strategy it used, how many rows it read and which groups changed.
 
-Node.js 22.15+ · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/enzyme-typescript/blob/main/FEATURES.md) · [Guide](docs/views.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/enzyme-typescript/blob/main/FEATURES.md) · [Guide](docs/views.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 <a id="run-a-mixed-table-view"></a>
 
@@ -53,6 +53,18 @@ try {
 After `npm run build`, use `node dist/cli.js --help` for options or `node dist/cli.js --version` to check the version. The installed command is `enzyme`.
 
 For your own view definition, run `node dist/cli.js explain view.json` to see the source versions and refresh strategy. The [sales dashboard](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/lakehouse-engines.md) follows a changed order through a refresh.
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `enzyme` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/enzyme" --version
+```
 
 ## Guides
 

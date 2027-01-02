@@ -1,4 +1,4 @@
-# Enzyme TypeScript
+# Enzyme TypeScript - Refresh materialized views on Iceberg and Delta Lake
 
 Enzyme keeps SQL materialized views in sync with Apache Iceberg and Delta Lake tables. It saves group totals, join indexes and table versions in SQLite. Each refresh tells you which strategy it used, how many rows it read and which groups changed.
 

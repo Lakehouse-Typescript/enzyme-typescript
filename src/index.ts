@@ -37,7 +37,11 @@ export class MaterializedView {
   readonly id: string;
   private running: Promise<unknown> = Promise.resolve();
   /** @internal */
-  constructor(private readonly ctx: Context) {
+  static fromContext(ctx: Context): MaterializedView {
+    return new MaterializedView(ctx);
+  }
+
+  private constructor(private readonly ctx: Context) {
     this.id = JSON.stringify(['enzyme', ctx.name, ctx.sql]);
   }
   async explain(options: RefreshOptions = {}) {
@@ -168,7 +172,7 @@ export class Enzyme {
       (!Number.isFinite(options.maxChangeRatio) || options.maxChangeRatio < 0)
     )
       throw new RangeError('Expected a nonnegative change ratio');
-    return new MaterializedView({
+    return MaterializedView.fromContext({
       name,
       sql,
       store: this.store,
